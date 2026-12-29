@@ -1,0 +1,76 @@
+name: Tests and wheel
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      cuda:
+        description: Run CUDA tests on a provisioned self-hosted runner
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  stdlib:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ['3.10', '3.11', '3.12']
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -B -m pip install ".[dev]"
+      - run: python -B -m pytest --ignore=tests/cpu --ignore=tests/gpu -m "not torch and not cuda" -q -p no:cacheprovider
+
+  torch-cpu:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ['3.10', '3.11', '3.12']
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -B -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: python -B -m pip install ".[dev]"
+      - run: python -B -m pytest tests/cpu -m torch -q -p no:cacheprovider
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -B -m pip install build twine
+      - run: python -B -m build
+      - run: python -B -m twine check dist/*
+      - run: |
+          python -B -m venv "$RUNNER_TEMP/wheel-check"
+          "$RUNNER_TEMP/wheel-check/bin/python" -B -m pip install --no-index --no-deps dist/*.whl
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/wheel-check/bin/python" -B -I -c "import ai_infra_moe"
+          PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/wheel-check/bin/ai-infra-moe" doctor
+
+  cuda:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.cuda }}
+    runs-on: [self-hosted, cuda]
+    env:
+      AI_INFRA_MOE_MODEL_DIR: ${{ vars.AI_INFRA_MOE_MODEL_DIR }}
+      AI_INFRA_MOE_FIXTURE_PATH: ${{ vars.AI_INFRA_MOE_FIXTURE_PATH }}
+      AI_INFRA_MOE_WORKLOAD_PATH: ${{ vars.AI_INFRA_MOE_WORKLOAD_PATH }}
+      AI_INFRA_MOE_FIXTURE_MANIFEST: ${{ vars.AI_INFRA_MOE_FIXTURE_MANIFEST }}
+      AI_INFRA_MOE_INPUT_IDS_PATH: ${{ vars.AI_INFRA_MOE_INPUT_IDS_PATH }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: python -B -m pytest tests/gpu -m cuda -q -p no:cacheprovider
+        env:
+          TRITON_CACHE_DIR: ${{ runner.temp }}/ai-infra-moe-triton
