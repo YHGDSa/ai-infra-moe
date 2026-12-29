@@ -48,6 +48,8 @@ class CapabilityRecord:
 
 
 CAPABILITY_MATRIX: tuple[CapabilityRecord, ...] = (
+    CapabilityRecord("granite-bf16-expert-storage", "fp32_activation_opt_in_implemented",
+                     "Round 4-A compares native BF16 expert storage against FP32 storage", "archived project validation"),
     CapabilityRecord("cpu-core", "implemented", "Stage 2 reference core delivery", "archived project validation"),
     CapabilityRecord("qwen3-layer", "contract_only", "Stage 3 single-layer BF16/FP16", "archived project validation"),
     CapabilityRecord("fp32", "granite_fp32_runner_implemented", "Stage 4 FP32 scoped validation", "archived project validation"),

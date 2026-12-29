@@ -80,6 +80,7 @@ def _cmd_generate_optin(args: argparse.Namespace) -> int:
         max_new_tokens=args.max_new_tokens,
         output_dir=args.output_dir,
         decode_kernel=args.decode_kernel,
+        expert_weight_dtype=args.expert_weight_dtype,
         use_cuda_graph=args.use_cuda_graph,
         cache_dir=args.triton_cache_dir,
     )
@@ -121,6 +122,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_gen.add_argument("--empty-fill", choices=["on", "off"], default="on")
     p_gen.add_argument("--model-dir", type=Path, help="Local verified Granite model directory.")
     p_gen.add_argument("--decode-kernel", choices=["triton", "t1_gemv"], default="triton")
+    p_gen.add_argument("--expert-weight-dtype", choices=["fp32", "bf16"], default="fp32")
     p_gen.add_argument("--use-cuda-graph", action="store_true")
     p_gen.add_argument("--triton-cache-dir", type=Path)
     p_gen.add_argument("--prompt", default="Hello, please introduce yourself.")

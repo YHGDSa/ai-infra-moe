@@ -30,6 +30,8 @@ def _kernels(name):
                                 (row[:, None] < end) & (ix[None, :] < H), 0)
                     b = tl.load(W + e * D * H + col[None, :] * H + ix[:, None],
                                 (col[None, :] < D) & (ix[:, None] < H), 0)
+                    if X.dtype.element_ty == tl.float32:
+                        b = b.to(tl.float32)
                     acc += tl.dot(a, b, input_precision="ieee")
                 tl.store(Y + row[:, None] * D + col[None, :], acc,
                          (row[:, None] < end) & (col[None, :] < D))
@@ -60,8 +62,9 @@ def segment_matmul(x, offsets, weight):
         raise ValueError("expected x[N,H], weight[E,D,H], offsets[E+1]")
     if not x.is_cuda or weight.device != x.device or offsets.device != x.device:
         raise ValueError("all tensors must be on the same CUDA device")
-    if x.dtype not in (torch.float16, torch.bfloat16, torch.float32) or weight.dtype != x.dtype:
-        raise ValueError("matching FP16/BF16/FP32 inputs required")
+    if x.dtype not in (torch.float16, torch.bfloat16, torch.float32) or (
+            weight.dtype != x.dtype and (x.dtype, weight.dtype) != (torch.float32, torch.bfloat16)):
+        raise ValueError("unsupported dtype combination; use matching dtypes or FP32 activation with BF16 weights")
     if offsets.dtype not in (torch.int32, torch.int64):
         raise ValueError("integer offsets required")
     if not all(t.is_contiguous() for t in (x, offsets, weight)):

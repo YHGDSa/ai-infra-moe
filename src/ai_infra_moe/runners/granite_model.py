@@ -40,7 +40,24 @@ def verify_checkpoint(model_dir):
     return folder, entries["model.safetensors"]["size"], sha256_file(manifest_path)
 
 
-def load_fp32(model_dir, *, decode_kernel="triton", fill=True, cache_dir=None):
+def _prepare_mixed_cpu(model, torch):
+    expert_suffixes = (".block_sparse_moe.input_linear.weight", ".block_sparse_moe.output_linear.weight")
+    parameters = list(model.named_parameters())
+    experts = [parameter for name, parameter in parameters if name.endswith(expert_suffixes)]
+    if len(experts) != 48 or any(p.dtype != torch.bfloat16 for p in experts):
+        raise ValueError("expected 48 native BF16 expert tensors in the pinned checkpoint")
+    if any(p.device.type != "cpu" for _, p in parameters):
+        raise ValueError("mixed storage must be prepared before CUDA transfer")
+    for name, parameter in parameters:
+        if not name.endswith(expert_suffixes):
+            parameter.data = parameter.detach().float()
+    return sum(p.numel() * p.element_size() for p in model.parameters())
+
+
+def load_fp32(model_dir, *, decode_kernel="triton", fill=True, cache_dir=None,
+              expert_weight_dtype="fp32"):
+    if expert_weight_dtype not in ("fp32", "bf16"):
+        raise ValueError("expert_weight_dtype must be fp32 or bf16")
     torch = require_torch("FP32 Granite loading")
     hf = require_transformers("FP32 Granite loading")
     if hf.__version__ != "4.51.3":
@@ -52,17 +69,26 @@ def load_fp32(model_dir, *, decode_kernel="triton", fill=True, cache_dir=None):
         raise RuntimeError("FP32 Granite execution requires CUDA")
     before = memory_snapshot("cuda")
     minimum = checkpoint_bytes * 2 + 512 * 1024**2
-    if before["free_bytes"] < minimum:
+    if expert_weight_dtype == "fp32" and before["free_bytes"] < minimum:
         raise InsufficientVRAMError(before, minimum)
     tokenizer = hf.AutoTokenizer.from_pretrained(folder, local_files_only=True, trust_remote_code=False)
+    mixed = expert_weight_dtype == "bf16"
     model = hf.AutoModelForCausalLM.from_pretrained(
-        folder, torch_dtype=torch.float32, attn_implementation="sdpa", use_safetensors=True,
+        folder, torch_dtype=torch.bfloat16 if mixed else torch.float32,
+        attn_implementation="sdpa", use_safetensors=True,
         low_cpu_mem_usage=False, local_files_only=True, trust_remote_code=False,
-    ).eval().requires_grad_(False).to("cuda")
+    ).eval().requires_grad_(False)
+    if mixed:
+        minimum = _prepare_mixed_cpu(model, torch) + 512 * 1024**2
+        pre_transfer = memory_snapshot("cuda")
+        if pre_transfer["free_bytes"] < minimum:
+            raise InsufficientVRAMError(pre_transfer, minimum)
+    model.to("cuda")
     pointers = {id(p): p.data_ptr() for p in model.parameters()}
-    wrappers = install(model, "triton", decode_kernel=decode_kernel)
+    wrappers = install(model, "triton", decode_kernel=decode_kernel, expert_weight_dtype=expert_weight_dtype)
     if pointers != {id(p): p.data_ptr() for p in model.parameters()}:
         raise RuntimeError("Granite adapter changed checkpoint parameter identity")
     return model, tokenizer, wrappers, {"repo": REPO, "revision": REVISION,
                                         "manifest_sha256": manifest_sha256, "before": before,
+                                        "expert_weight_dtype": expert_weight_dtype, "required_free_bytes": minimum,
                                         "after": memory_snapshot("cuda")}

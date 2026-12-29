@@ -18,6 +18,7 @@ def run_generate_optin(
     max_new_tokens: int = 64,
     output_dir: Path | None = None,
     decode_kernel: str = "triton",
+    expert_weight_dtype: str = "fp32",
     use_cuda_graph: bool = False,
     cache_dir: Path | None = None,
 ) -> dict:
@@ -37,15 +38,17 @@ def run_generate_optin(
 
     startup = perf_counter()
     model, tokenizer, _, provenance = load_fp32(
-        model_dir, decode_kernel=decode_kernel, fill=empty_fill == "on", cache_dir=cache_dir)
+        model_dir, decode_kernel=decode_kernel, fill=empty_fill == "on", cache_dir=cache_dir,
+        expert_weight_dtype=expert_weight_dtype)
     load_ms = (perf_counter() - startup) * 1000
     rendered = tokenizer.apply_chat_template([{"role": "user", "content": prompt}], tokenize=False,
                                              add_generation_prompt=True)
     ids = tokenizer(rendered, return_tensors="pt", add_special_tokens=False).input_ids.to(model.device)
-    runner = GraniteStaticGraphRunner(model, use_cuda_graph=use_cuda_graph)
+    runner = GraniteStaticGraphRunner(model, use_cuda_graph=use_cuda_graph, expert_weight_dtype=expert_weight_dtype)
     result = runner.generate(ids, max_new_tokens=max_new_tokens)
     payload = {"status": "completed", "dtype": "float32", "runner": "static_graph" if use_cuda_graph else "static_eager",
                "decode_kernel": decode_kernel, "empty_fill": empty_fill, "input_ids": ids[0].tolist(),
+               "expert_weight_dtype": expert_weight_dtype,
                "output_text": tokenizer.decode(result.token_ids, skip_special_tokens=True),
                "load_ms": load_ms, "checkpoint": provenance, "after": memory_snapshot(model.device), **asdict(result)}
     if output_dir is not None:

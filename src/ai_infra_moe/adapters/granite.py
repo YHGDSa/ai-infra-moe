@@ -17,7 +17,7 @@ def _adapter_type():
     nn = torch.nn
 
     class GraniteAdapter(nn.Module):
-        def __init__(self, reference, backend="official", *, decode_kernel="triton"):
+        def __init__(self, reference, backend="official", *, decode_kernel="triton", expert_weight_dtype="fp32"):
             super().__init__()
             if backend not in ("official", "triton"):
                 raise ValueError("backend must be official or triton")
@@ -26,8 +26,15 @@ def _adapter_type():
             first = weights[0]
             if not first.is_cuda or first.dtype not in (torch.bfloat16, torch.float16, torch.float32):
                 raise ValueError("CUDA FP32/BF16/FP16 reference required")
-            if any(w.device != first.device or w.dtype != first.dtype or not w.is_contiguous() for w in weights):
-                raise ValueError("weights must be contiguous on the same CUDA device/dtype")
+            if expert_weight_dtype not in ("fp32", "bf16"):
+                raise ValueError("expert_weight_dtype must be fp32 or bf16")
+            mixed = expert_weight_dtype == "bf16"
+            if mixed and (first.dtype != torch.float32 or backend == "official"):
+                raise ValueError("BF16 expert storage requires the Triton backend and an FP32 router")
+            expected = torch.bfloat16 if mixed else first.dtype
+            if (any(w.device != first.device or not w.is_contiguous() for w in weights)
+                    or any(w.dtype != expected for w in weights[1:])):
+                raise ValueError("expert dtype or CUDA device/layout does not match the configured path")
             e, h = first.shape
             i = reference.hidden_size
             if weights[1].shape != (e, 2 * i, h) or weights[2].shape != (e, h, i):
@@ -39,6 +46,7 @@ def _adapter_type():
             if decode_kernel == "t1_gemv" and first.dtype != torch.float32:
                 raise ValueError("T=1 GEMV decode requires FP32 Granite weights")
             self.decode_kernel = decode_kernel
+            self.expert_weight_dtype = expert_weight_dtype
             self.reference = reference
             self.backend = backend
             self.reset_stats()
@@ -55,12 +63,14 @@ def _adapter_type():
             weight = self.reference.input_linear.weight
             if hidden_states.ndim != 3 or hidden_states.shape[-1] != weight.shape[-1]:
                 raise ValueError("expected hidden states [B,S,H]")
-            if hidden_states.device != weight.device or hidden_states.dtype != weight.dtype:
-                raise ValueError("input must match CUDA weights device/dtype")
+            if hidden_states.device != weight.device or hidden_states.dtype != self.reference.router.layer.weight.dtype:
+                raise ValueError("input must match the CUDA router device and activation dtype")
             if self.backend not in ("official", "triton"):
                 raise ValueError("unknown backend")
             n = hidden_states.shape[0] * hidden_states.shape[1]
             if self.backend == "official":
+                if self.expert_weight_dtype == "bf16":
+                    raise ValueError("Official backend is unsupported with BF16 expert storage")
                 result = self.reference(hidden_states)
             elif n == 1 and self.decode_kernel == "t1_gemv":
                 result = _routed_decode(self.reference, hidden_states)
@@ -117,14 +127,15 @@ def __getattr__(name):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-def install(model, backend="official", *, decode_kernel="triton"):
+def install(model, backend="official", *, decode_kernel="triton", expert_weight_dtype="fp32"):
     """Wrap all MoE blocks in place, retaining original Parameter identities."""
     GraniteAdapter = _adapter_type()
     if model.config.model_type != "granitemoe" or model.config.hidden_act != "silu":
         raise ValueError("this adapter supports Granite MoE with SiLU only")
     if any(isinstance(layer.block_sparse_moe, GraniteAdapter) for layer in model.model.layers):
         raise ValueError("adapters are already installed")
-    wrappers = [GraniteAdapter(layer.block_sparse_moe, backend, decode_kernel=decode_kernel).eval() for layer in model.model.layers]
+    wrappers = [GraniteAdapter(layer.block_sparse_moe, backend, decode_kernel=decode_kernel,
+                               expert_weight_dtype=expert_weight_dtype).eval() for layer in model.model.layers]
     for layer, wrapper in zip(model.model.layers, wrappers):
         layer.block_sparse_moe = wrapper
     return wrappers
@@ -133,6 +144,9 @@ def install(model, backend="official", *, decode_kernel="triton"):
 def set_backend(wrappers, backend):
     if backend not in ("official", "triton"):
         raise ValueError("unknown backend")
+    wrappers = tuple(wrappers)
+    if backend == "official" and any(getattr(w, "expert_weight_dtype", "fp32") == "bf16" for w in wrappers):
+        raise ValueError("Official backend is unsupported with BF16 expert storage")
     for wrapper in wrappers:
         wrapper.backend = backend
         wrapper.reset_stats()

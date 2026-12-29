@@ -127,9 +127,10 @@ def validate_inputs(x, ids, weights, w_in, w_out):
     tensors = (x, ids, weights, w_in, w_out)
     if not x.is_cuda or any(t.device != x.device for t in tensors):
         raise ValueError("all tensors must be on the same CUDA device")
-    if x.dtype not in (torch.float32, torch.bfloat16) or any(
-            t.dtype != x.dtype for t in (weights, w_in, w_out)):
-        raise ValueError("activation, route weights and expert weights must match FP32 or BF16 dtype")
+    if (x.dtype not in (torch.float32, torch.bfloat16) or weights.dtype != x.dtype
+            or w_in.dtype != w_out.dtype or
+            (w_in.dtype != x.dtype and (x.dtype, w_in.dtype) != (torch.float32, torch.bfloat16))):
+        raise ValueError("unsupported dtype combination; route weights must match activations and expert weights must match each other")
     if ids.dtype not in (torch.int32, torch.int64):
         raise ValueError("expert IDs must have integer dtype")
     if not all(t.is_contiguous() for t in tensors):
@@ -166,9 +167,10 @@ def _routed_decode(ref, hidden):
     x = hidden.reshape(1, hidden.shape[-1]).contiguous()
     w_in, w_out = ref.input_linear.weight, ref.output_linear.weight
     if (not x.is_cuda or x.device != w_in.device or x.device != w_out.device
-            or x.dtype != w_in.dtype or x.dtype != w_out.dtype or x.dtype != torch.float32
+            or w_in.dtype != w_out.dtype or w_in.dtype not in (torch.float32, torch.bfloat16)
+            or x.dtype != torch.float32
             or not w_in.is_contiguous() or not w_out.is_contiguous()):
-        raise ValueError("decode weights and activations must be contiguous same-device FP32")
+        raise ValueError("decode needs same-device contiguous FP32 activations and matching FP32 or BF16 weights")
     logits = ref.router.layer(x).float()
     if logits.shape[-1] != w_in.shape[0] or logits.shape[-1] != w_out.shape[0]:
         raise ValueError("Router and expert weight counts disagree")

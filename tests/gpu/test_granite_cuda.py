@@ -99,12 +99,34 @@ def test_no_grad_and_contiguity(tensors):
         t1_fused_gemv(*tensors)
 
 
+@pytest.mark.parametrize("activation,weight", [(torch.bfloat16, torch.float32),
+                                                 (torch.float32, torch.float16),
+                                                 (torch.float16, torch.bfloat16)])
+def test_unsupported_mixed_dtypes(tensors, activation, weight):
+    x, ids, route, wi, wo = tensors
+    x, route, wi, wo = x.to(activation), route.to(activation), wi.to(weight), wo.to(weight)
+    with torch.no_grad(), pytest.raises(ValueError, match="dtype"):
+        t1_fused_gemv(x, ids, route, wi, wo)
+    grouped_offsets = torch.tensor([0, 1, 1], device="cuda")
+    with torch.no_grad(), pytest.raises(ValueError, match="dtype"):
+        segment_matmul(x, grouped_offsets, wi)
+
+
+def test_mixed_grouped_ragged_projection():
+    x = torch.randn(5, 37, device="cuda")
+    weight = torch.randn(3, 19, 37, device="cuda").bfloat16()
+    offsets = torch.tensor([0, 2, 2, 5], device="cuda")
+    with torch.no_grad():
+        torch.testing.assert_close(segment_matmul(x, offsets, weight),
+                                   segment_matmul(x, offsets, weight.float()), atol=0, rtol=0)
+
+
 def test_real_layer_against_official_triton_and_cpu_fp64():
+    fixture, workload, manifest = external_paths(
+        "AI_INFRA_MOE_FIXTURE_PATH", "AI_INFRA_MOE_WORKLOAD_PATH", "AI_INFRA_MOE_FIXTURE_MANIFEST")
     from transformers.models.granitemoe.configuration_granitemoe import GraniteMoeConfig
     from transformers.models.granitemoe.modeling_granitemoe import GraniteMoeMoE
 
-    fixture, workload, manifest = external_paths(
-        "AI_INFRA_MOE_FIXTURE_PATH", "AI_INFRA_MOE_WORKLOAD_PATH", "AI_INFRA_MOE_FIXTURE_MANIFEST")
     source_manifest = json.loads(manifest.read_text(encoding="utf-8"))
     from ai_infra_moe.evidence.verify import sha256_file
     hashes = {p.name: sha256_file(p) for p in (fixture, workload)}
@@ -138,7 +160,23 @@ def test_real_layer_against_official_triton_and_cpu_fp64():
         for expected in refs.values():
             torch.testing.assert_close(actual.cpu(), expected, atol=1e-4, rtol=1e-4)
         torch.testing.assert_close(fused(h)[0].reshape_as(actual), actual, atol=0, rtol=0)
+    with torch.no_grad():
+        prior_paths = {(kernel, length): adapter(h.expand(1, length, -1).contiguous())[0]
+                       for kernel, adapter in (("triton", old), ("t1_gemv", fused))
+                       for length in (1, 5)}
+        ref.input_linear.weight = torch.nn.Parameter(wi.bfloat16(), requires_grad=False)
+        ref.output_linear.weight = torch.nn.Parameter(wo.bfloat16(), requires_grad=False)
+        mixed = GraniteAdapter(ref, "triton", expert_weight_dtype="bf16").eval()
+        with pytest.raises(ValueError, match="Official"):
+            set_backend([mixed], "official")
+        mixed_errors = {}
+        for (kernel, length), prior_output in prior_paths.items():
+            mixed.decode_kernel = kernel
+            mixed_output = mixed(h.expand(1, length, -1).contiguous())[0]
+            torch.testing.assert_close(mixed_output, prior_output, atol=.001, rtol=.0001)
+            mixed_errors[f"{kernel}_{length}"] = float((mixed_output - prior_output).abs().max())
     record("real_layer", {"selected_config": dict(SELECTED), "fixture_sha256": hashes,
+                          "mixed_vs_fp32_max_abs": mixed_errors,
                           "max_abs": {k: float((v - actual.cpu()).abs().max()) for k, v in refs.items()}})
 
 

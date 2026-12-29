@@ -51,6 +51,27 @@ ai-infra-moe generate-optin --model-dir $modelDir --empty-fill off --decode-kern
 
 Defaults are fill-on, grouped Triton and StaticCache Eager. Graph uses FP32 batch-one greedy decode with natural EOS and a fixed 256-position cache. T=1 GEMV applies only during decode. `TRITON_CACHE_DIR` or the CLI cache option selects the cache directory; `configure_triton_env()` and `configure_deterministic_runtime()` also support explicit library setup.
 
+### v0.2.0 · BF16 expert storage
+
+`--expert-weight-dtype bf16` keeps the 24 layers' expert projections in native BF16. Triton converts weights to FP32 in registers. Activations, routing, attention and KV remain FP32. FP32 expert storage and fill-on remain the defaults. Pure BF16 activation remains unvalidated.
+
+```powershell
+ai-infra-moe generate-optin --model-dir $modelDir --expert-weight-dtype bf16 --decode-kernel t1_gemv --use-cuda-graph
+```
+
+The paired comparison used the v0.1.0-style FP32 storage baseline and the new v0.2.0 opt-in on one RTX 4060, with fill-off, fixed English and Chinese 64-token prompts and balanced independent processes.
+
+| Measurement | FP32 expert storage | BF16 expert storage |
+| --- | ---: | ---: |
+| GEMV Graph runner TPOT, ms/token | 11.009–11.176 | 8.211–8.225 |
+| GEMV Graph pure replay, ms | 10.574–10.632 | 7.851–7.892 |
+| Load peak allocated / reserved, MiB | 5091.20 / 5106.00 | 2787.20 / 2802.00 |
+| Run peak allocated / reserved, MiB | 5283.19 / 5308.00 | 2979.19 / 3004.00 |
+| 24-layer Grouped sweep, CUDA event ms | 18.634 | 24.062 |
+| 24-layer GEMV sweep, CUDA event ms | 5.514 | 5.730 |
+
+The 24-layer microbenchmarks varied between processes, and Grouped Graph TPOT rose from 20.153–20.330 to 20.701–21.093 ms/token. All paired token sequences matched. Grouped logits and sampled KV were bitwise equal. GEMV Graph maximum absolute differences were 2.527e-5 for logits and 4.578e-5 for KV. The values above come from the paired validation of the storage option.
+
 ### Historical performance on RTX 4060
 
 | Evidence | Measured comparison |

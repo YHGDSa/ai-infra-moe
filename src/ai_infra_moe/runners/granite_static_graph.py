@@ -19,7 +19,9 @@ def memory_snapshot(device):
     torch = require_torch("CUDA memory snapshot")
     free, total = torch.cuda.mem_get_info(device)
     return {"free_bytes": free, "total_bytes": total, "allocated_bytes": torch.cuda.memory_allocated(device),
-            "reserved_bytes": torch.cuda.memory_reserved(device), "zero_free_boundary": free == 0}
+            "reserved_bytes": torch.cuda.memory_reserved(device), "zero_free_boundary": free == 0,
+            "peak_allocated_bytes": torch.cuda.max_memory_allocated(device),
+            "peak_reserved_bytes": torch.cuda.max_memory_reserved(device)}
 
 
 @dataclass(frozen=True)
@@ -37,7 +39,7 @@ class GenerationResult:
 class GraniteStaticGraphRunner:
     """Batch-one, unpadded FP32 Granite inference. Use one runner per CUDA stream."""
 
-    def __init__(self, model, *, capacity=256, use_cuda_graph=False):
+    def __init__(self, model, *, capacity=256, use_cuda_graph=False, expert_weight_dtype="fp32"):
         torch = require_torch("Granite StaticCache")
         hf = require_transformers("Granite StaticCache")
         if hf.__version__ != "4.51.3":
@@ -59,6 +61,10 @@ class GraniteStaticGraphRunner:
         if not self.wrappers or not all(isinstance(w, GraniteAdapter) and w.backend == "triton"
                                         for w in self.wrappers):
             raise ValueError("install the package GraniteAdapter with backend='triton' first")
+        if expert_weight_dtype not in ("fp32", "bf16") or any(
+                w.expert_weight_dtype != expert_weight_dtype for w in self.wrappers):
+            raise ValueError("runner expert_weight_dtype must match all installed Granite adapters")
+        self.expert_weight_dtype = expert_weight_dtype
         self.decode_kernels = tuple(w.decode_kernel for w in self.wrappers)
         self.use_cuda_graph = use_cuda_graph
         self.model, self.torch, self.device, self.capacity = model, torch, device, capacity
@@ -141,6 +147,7 @@ class GraniteStaticGraphRunner:
         check_span(0, length, self.capacity)
         check_span(0, length + max_new_tokens - 1, self.capacity)
         if self.model.training or any(w.backend != "triton" or w.decode_kernel != k
+                                      or w.expert_weight_dtype != self.expert_weight_dtype
                                       for w, k in zip(self.wrappers, self.decode_kernels)):
             raise RuntimeError("model eval mode and runner kernel configuration must stay fixed")
         eos_value = self.model.generation_config.eos_token_id
